@@ -1,0 +1,30 @@
+[package]
+name = "slh_example"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+description = "SLH-DSA authentication on Hyperliquid testnet"
+
+[dependencies]
+# Hexadecimal keys, addresses and signatures.
+hex = "0.4.3"
+# SLH-DSA, keccak256 and base64. `vendored` builds OpenSSL from source, because
+# many systems have a version older than 3.5, the first with SLH-DSA. It comes
+# with openssl-src, whose version ends in that of OpenSSL: see Cargo.lock.
+openssl = { version = "0.10.83", features = ["vendored"] }
+# HTTP, with TLS from the OpenSSL above, or from the system on macOS.
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "native-tls"] }
+# Requests are signed as MessagePack.
+rmp-serde = "1.3.1"
+# The ECDSA signature. Returns the recovery id, which OpenSSL does not.
+secp256k1 = { version = "0.33.1", features = ["recovery"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+
+# The tests call OpenSSL directly: the safe crate cannot switch SLH-DSA to the
+# deterministic variant that the documented examples use.
+[dev-dependencies]
+foreign-types = "0.3.2"
+openssl-sys = "0.9.119"
