@@ -37,8 +37,9 @@ is in an unusual place.
 
 ## How it works
 
-1. The payload is the MessagePack encoding of the chain (`Testnet`), the user,
-   the action, the nonce and the optional `expiresAfter`.
+1. The payload is the MessagePack encoding of the chain (`Testnet`), the user
+   kind (`m` here), the user, the action, the nonce and the optional
+   `expiresAfter`.
 2. The ECDSA key signs the keccak256 hash of `0x19`, `Hyperliquid` and the
    payload.
 3. The SLH-DSA key signs the payload itself, with the pure interface of
@@ -67,4 +68,4 @@ of the examples in the [API documentation].
 [MIT](LICENSE)
 
 [FIPS 205]: https://csrc.nist.gov/pubs/fips/205/final
-[API documentation]: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/exchange-endpoint#slh-dsa-keys-testnet-only
+[API documentation]: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/core-endpoint

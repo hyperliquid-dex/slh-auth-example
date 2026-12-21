@@ -15,10 +15,11 @@
 
 mod signing;
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     env, fs,
     io::{ErrorKind, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     thread::sleep,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -152,13 +153,14 @@ fn load_key(path: &Path) -> Result<SlhKey> {
 }
 
 /// Saves a new key before it is set: an address whose SLH-DSA secret key is
-/// lost can no longer sign actions.
+/// lost can no longer sign actions. On Unix, only the owner can read the file;
+/// elsewhere it gets the default permissions of the directory.
 fn load_or_create_key(path: &Path) -> Result<SlhKey> {
-    let file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path);
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(path);
     let mut file = match file {
         Ok(file) => file,
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return load_key(path),
