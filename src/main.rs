@@ -1,5 +1,5 @@
 //! Sets an SLH-DSA key for a Hyperliquid testnet address, then sends an action
-//! signed with both ECDSA and SLH-DSA.
+//! or a HyperEVM transaction signed with both ECDSA and SLH-DSA.
 //!
 //!     export HL_PRIVATE_KEY=0x...
 //!     cargo run --release --locked -- <command>
@@ -9,9 +9,11 @@
 //!     noop         an action that does nothing (the default)
 //!     send-asset   move 20 USDC from the spot to the perp balance of the account
 //!     order        place an order far from the market, then cancel it
+//!     evm-send     move 0.001 HYPE from HyperEVM to the spot balance of the address
 //!     clear        clear the key
 //!
-//! HL_API_URL overrides the address of the API.
+//! HL_API_URL and HL_EVM_URL override the addresses of the API and of the
+//! HyperEVM JSON-RPC.
 
 mod signing;
 
@@ -28,18 +30,23 @@ use std::{
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
 use signing::{
-    Action, Address, Cancel, Order, OrderType, Result, SignedAction, SlhKey, Wallet, hex0x,
-    sign_request,
+    Action, Address, Cancel, Order, OrderType, Result, SignedAction, SlhKey, Transfer, Wallet,
+    hex0x, sign_request, sign_transfer,
 };
 
 const TESTNET_URL: &str = "https://api.hyperliquid-testnet.xyz";
+const TESTNET_EVM_URL: &str = "https://rpc.hyperliquid-testnet.xyz/evm";
+
+/// HYPE that is sent to this address on HyperEVM is credited to the spot
+/// balance of the sender on HyperCore.
+const HYPE_SYSTEM_ADDRESS: Address = [0x22; 20];
 
 /// USDC on testnet, as `name:tokenId` from the `spotMeta` info request.
 const USDC: &str = "USDC:0xeb62eee3685fc4c43992febcd9e75443";
 
 fn main() -> Result<()> {
     let command = env::args().nth(1).unwrap_or_else(|| "noop".into());
-    if !["noop", "send-asset", "order", "clear"].contains(&command.as_str()) {
+    if !["noop", "send-asset", "order", "evm-send", "clear"].contains(&command.as_str()) {
         return Err(format!("unknown command {command:?}").into());
     }
     let wallet = Wallet::from_hex(
@@ -100,6 +107,29 @@ fn main() -> Result<()> {
             let nonce = now_ms()?;
             let status = api.submit_one(&sign(action, nonce, Some(nonce + 60_000))?)?;
             println!("cancel       {status}");
+        }
+        "evm-send" => {
+            let address = json!(hex0x(&wallet.address));
+            let transfer = Transfer {
+                nonce: api
+                    .evm_number("eth_getTransactionCount", json!([address, "pending"]))?
+                    .try_into()?,
+                max_priority_fee_per_gas: api.evm_number("eth_maxPriorityFeePerGas", json!([]))?,
+                // Room for the base fee to rise before the transaction is included.
+                max_fee_per_gas: 2 * api.evm_number("eth_gasPrice", json!([]))?,
+                // The system address is a contract, which needs about 23,000.
+                gas_limit: 30_000,
+                to: HYPE_SYSTEM_ADDRESS,
+                value: 10u128.pow(15), // 0.001 HYPE
+            };
+            let (raw, slh_auth) = sign_transfer(&wallet, &key, &transfer)?;
+            let hash = api.evm("eth_sendRawTransaction2", json!([hex0x(&raw), slh_auth]))?;
+            println!("transaction  {hash}");
+            let receipt = api.wait_for_receipt(&hash)?;
+            if receipt["status"] != "0x1" {
+                return Err(format!("the transaction failed: {receipt}").into());
+            }
+            println!("             included in block {}", receipt["blockNumber"]);
         }
         "clear" => {
             // Signed by the key that it clears.
@@ -179,6 +209,7 @@ fn load_or_create_key(path: &Path) -> Result<SlhKey> {
 struct Api {
     client: Client,
     url: String,
+    evm_url: String,
 }
 
 impl Api {
@@ -190,18 +221,56 @@ impl Api {
             .timeout(Duration::from_secs(30))
             .build()?;
         let url = env::var("HL_API_URL").unwrap_or_else(|_| TESTNET_URL.into());
-        Ok(Self { client, url })
+        let evm_url = env::var("HL_EVM_URL").unwrap_or_else(|_| TESTNET_EVM_URL.into());
+        Ok(Self {
+            client,
+            url,
+            evm_url,
+        })
     }
 
     fn post(&self, path: &str, body: &impl serde::Serialize) -> Result<Value> {
-        let url = format!("{}{path}", self.url);
+        self.post_to(&format!("{}{path}", self.url), body)
+    }
+
+    fn post_to(&self, url: &str, body: &impl serde::Serialize) -> Result<Value> {
         let response = self.client.post(url).json(body).send()?;
         let status = response.status();
         let text = response.text()?;
         if !status.is_success() {
-            return Err(format!("{path}: HTTP {status}: {text}").into());
+            return Err(format!("{url}: HTTP {status}: {text}").into());
         }
         Ok(serde_json::from_str(&text)?)
+    }
+
+    /// A call of the HyperEVM JSON-RPC.
+    fn evm(&self, method: &str, params: Value) -> Result<Value> {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut response = self.post_to(&self.evm_url, &request)?;
+        match response.get_mut("result") {
+            Some(result) => Ok(result.take()),
+            None => Err(format!("{method}: {response}").into()),
+        }
+    }
+
+    /// A call that returns a number, which JSON-RPC gives in hexadecimal.
+    fn evm_number(&self, method: &str, params: Value) -> Result<u128> {
+        let result = self.evm(method, params)?;
+        let digits = result.as_str().and_then(|number| number.strip_prefix("0x"));
+        let digits = digits.ok_or_else(|| format!("{method}: unexpected result {result}"))?;
+        Ok(u128::from_str_radix(digits, 16)?)
+    }
+
+    /// The receipt is null until the transaction is in a block.
+    fn wait_for_receipt(&self, hash: &Value) -> Result<Value> {
+        for _ in 0..20 {
+            let receipt = self.evm("eth_getTransactionReceipt", json!([hash]))?;
+            if !receipt.is_null() {
+                return Ok(receipt);
+            }
+            sleep(Duration::from_millis(500));
+        }
+        Err("the transaction was accepted but is not in a block after 10 seconds".into())
     }
 
     /// The public key that is set for an address, if any.

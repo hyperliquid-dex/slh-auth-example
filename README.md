@@ -2,9 +2,11 @@
 
 On Hyperliquid testnet, an address can set an SLH-DSA-SHA2-128s ([FIPS 205])
 public key in addition to its ECDSA key. Every action that the address signs
-must then be sent to `/core` with a signature of each key.
+must then be sent to `/core` with a signature of each key, and every HyperEVM
+transaction of the address with `eth_sendRawTransaction2`.
 
-This example sets such a key, then sends actions signed with both.
+This example sets such a key, then sends actions and a HyperEVM transaction
+signed with both.
 
 > [!WARNING]
 > The SLH-DSA secret key is saved unencrypted as `slh-<address>.pem` in the
@@ -23,10 +25,12 @@ cargo run --release --locked -- noop
 | `noop`       | Sends an action that does nothing. This is the default.             |
 | `send-asset` | Moves 20 USDC from the spot to the perp balance of the address      |
 | `order`      | Places a post-only buy of ETH at half the market price, then cancels it. Needs USDC in the perp balance. |
+| `evm-send`   | Moves 0.001 HYPE from HyperEVM to the spot balance of the address. Needs HYPE on HyperEVM for the transfer and the gas. |
 | `clear`      | Clears the SLH-DSA key                                              |
 
 Every command except `clear` first creates and sets an SLH-DSA key if the
-address has none. Set `HL_API_URL` to use another API server.
+address has none. Set `HL_API_URL` to use another API server and `HL_EVM_URL`
+to use another HyperEVM JSON-RPC server.
 
 ## OpenSSL
 
@@ -37,9 +41,9 @@ is in an unusual place.
 
 ## How it works
 
-1. The payload is the MessagePack encoding of the chain (`Testnet`), the user
-   kind (`m` here), the user, the action, the nonce and the optional
-   `expiresAfter`.
+1. The payload is the MessagePack encoding of the chain (`Testnet`), the user,
+   the action, the nonce and the optional `expiresAfter`, in a map under the
+   key `a`.
 2. The ECDSA key signs the keccak256 hash of `0x19`, `Hyperliquid` and the
    payload.
 3. The SLH-DSA key signs the payload itself, with the pure interface of
@@ -48,7 +52,12 @@ is in an unusual place.
    its SLH-DSA public key.
 
 A key is set with a `setAuthState` action, which holds the new public key and
-its signature of `0x01`, `0x02` and the address that signs.
+its signature of the key message: the MessagePack encoding of the chain and the
+address that signs, in a map under the key `k`.
+
+A HyperEVM transaction is signed with ECDSA as usual. The SLH-DSA key signs the
+MessagePack encoding of the raw transaction as binary, in a map under the key
+`e`, and both are sent with `eth_sendRawTransaction2`.
 
 [`src/signing.rs`](src/signing.rs) has the keys, hashes and signatures, and
 [`src/main.rs`](src/main.rs) the requests. The example only acts for the address
@@ -60,8 +69,8 @@ that signs. The [API documentation] has the fields of each object.
 cargo test --release --locked
 ```
 
-The tests work offline. They reproduce the payloads, ECDSA digests and signatures
-of the examples in the [API documentation].
+The tests work offline. They reproduce the payloads, ECDSA digests, signatures
+and HyperEVM transaction of the examples in the [API documentation].
 
 ## License
 
