@@ -1,4 +1,5 @@
-//! Keys, hashing and signatures for signed actions on `/core`.
+//! Keys, hashing and signatures for signed actions on `/core` and for
+//! HyperEVM transactions.
 
 use openssl::{
     asn1::Asn1Object,
@@ -9,6 +10,7 @@ use openssl::{
 };
 use secp256k1::{Message, PublicKey, SecretKey, ecdsa::RecoverableSignature};
 use serde::{Serialize, Serializer};
+use std::collections::BTreeMap;
 
 pub type Error = Box<dyn std::error::Error>;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -20,6 +22,13 @@ const SLH_SIGNATURE_LEN: usize = 7_856;
 
 /// The ECDSA key signs the keccak256 hash of this and the payload.
 const ECDSA_PREFIX: &[u8] = b"\x19Hyperliquid";
+
+/// Everything that is signed is the MessagePack encoding of a map with one
+/// key, which says what it holds: `a` for an action, `k` for a key message and
+/// `e` for a HyperEVM transaction.
+fn encode(kind: &str, value: &impl Serialize) -> Result<Vec<u8>> {
+    Ok(rmp_serde::to_vec_named(&BTreeMap::from([(kind, value)]))?)
+}
 
 pub fn keccak256(data: &[u8]) -> Result<[u8; 32]> {
     let md = Md::fetch(None, "KECCAK-256", None)?;
@@ -206,11 +215,26 @@ impl SlhKey {
         })
     }
 
-    /// The signature of a key being set, over the key message: `0x01`, `0x02`
-    /// (testnet) and the address that signs the action.
+    /// The signature of a key being set, over the key message.
     pub fn prove_possession(&self, signer: &Address) -> Result<SlhAuth> {
-        self.sign(&[&[0x01, 0x02][..], signer].concat())
+        self.sign(&key_message(signer)?)
     }
+}
+
+/// What a new key signs: the chain and the address that signs the action.
+fn key_message(signer: &Address) -> Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct KeyMessage {
+        #[serde(rename = "c")]
+        chain: &'static str,
+        #[serde(rename = "u")]
+        user: String,
+    }
+    let message = KeyMessage {
+        chain: "Testnet",
+        user: hex0x(signer),
+    };
+    encode("k", &message)
 }
 
 // ---------------------------------------------------------------------------
@@ -244,16 +268,22 @@ impl Wallet {
         Ok(Self { key, address })
     }
 
-    /// Signs a hash directly. `s` is in its canonical (low) form.
-    fn sign(&self, digest: [u8; 32]) -> Rsv {
+    /// Signs a hash directly. Returns the recovery id, 0 or 1, and `r || s`
+    /// with `s` in its canonical (low) form.
+    fn sign_digest(&self, digest: [u8; 32]) -> (u8, [u8; 64]) {
         let signature =
             RecoverableSignature::sign_ecdsa_recoverable(Message::from_digest(digest), &self.key);
         let (recovery_id, rs) = signature.serialize_compact();
+        (recovery_id.to_u8(), rs)
+    }
+
+    fn sign(&self, digest: [u8; 32]) -> Rsv {
+        let (recovery_id, rs) = self.sign_digest(digest);
         let number = |bytes| format!("0x{}", hex::encode(bytes).trim_start_matches('0'));
         Rsv {
             r: number(&rs[..32]),
             s: number(&rs[32..]),
-            v: 27 + recovery_id.to_u8(),
+            v: 27 + recovery_id,
         }
     }
 }
@@ -328,7 +358,7 @@ impl<'a, A: Serialize> Payload<'a, A> {
             nonce,
             expires_after,
         };
-        Ok(rmp_serde::to_vec_named(&payload)?)
+        encode("a", &payload)
     }
 }
 
@@ -361,6 +391,111 @@ pub fn sign_request(
         expires_after,
         auth,
     })
+}
+
+// ---------------------------------------------------------------------------
+// HyperEVM
+// ---------------------------------------------------------------------------
+
+/// HyperEVM testnet.
+const EVM_CHAIN_ID: u64 = 998;
+
+/// An EIP-1559 transaction that moves HYPE, without data or access list.
+pub struct Transfer {
+    pub nonce: u64,
+    pub max_priority_fee_per_gas: u128,
+    pub max_fee_per_gas: u128,
+    pub gas_limit: u64,
+    pub to: Address,
+    pub value: u128,
+}
+
+impl Transfer {
+    /// The fields that the ECDSA key signs, each in RLP.
+    fn fields(&self) -> Vec<Vec<u8>> {
+        vec![
+            rlp_uint(&EVM_CHAIN_ID.to_be_bytes()),
+            rlp_uint(&self.nonce.to_be_bytes()),
+            rlp_uint(&self.max_priority_fee_per_gas.to_be_bytes()),
+            rlp_uint(&self.max_fee_per_gas.to_be_bytes()),
+            rlp_uint(&self.gas_limit.to_be_bytes()),
+            rlp_bytes(&self.to),
+            rlp_uint(&self.value.to_be_bytes()),
+            rlp_bytes(&[]), // data
+            rlp_list(&[]),  // access list
+        ]
+    }
+}
+
+/// An EIP-1559 transaction is the type byte 2, then the list of its fields.
+fn eip1559(fields: &[Vec<u8>]) -> Vec<u8> {
+    [&[2][..], &rlp_list(fields)].concat()
+}
+
+/// Signs a transaction of an address that has an SLH-DSA key. Returns the two
+/// parameters of `eth_sendRawTransaction2`: the raw transaction, which is
+/// signed with ECDSA as usual, and the `slhAuth`.
+pub fn sign_transfer(
+    wallet: &Wallet,
+    slh: &SlhKey,
+    transfer: &Transfer,
+) -> Result<(Vec<u8>, SlhAuth)> {
+    let mut fields = transfer.fields();
+    let (recovery_id, rs) = wallet.sign_digest(keccak256(&eip1559(&fields))?);
+    fields.extend([
+        rlp_uint(&[recovery_id]),
+        rlp_uint(&rs[..32]),
+        rlp_uint(&rs[32..]),
+    ]);
+    let raw = eip1559(&fields);
+    let slh_auth = slh.sign(&evm_message(&raw)?)?;
+    Ok((raw, slh_auth))
+}
+
+/// What the SLH-DSA key signs: the raw transaction as MessagePack binary.
+fn evm_message(raw: &[u8]) -> Result<Vec<u8>> {
+    struct Binary<'a>(&'a [u8]);
+    impl Serialize for Binary<'_> {
+        fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            s.serialize_bytes(self.0)
+        }
+    }
+    encode("e", &Binary(raw))
+}
+
+fn without_leading_zeros(bytes: &[u8]) -> &[u8] {
+    let zeros = bytes.iter().take_while(|byte| **byte == 0).count();
+    &bytes[zeros..]
+}
+
+/// RLP of an integer, given as big-endian bytes.
+fn rlp_uint(bytes: &[u8]) -> Vec<u8> {
+    rlp_bytes(without_leading_zeros(bytes))
+}
+
+fn rlp_bytes(bytes: &[u8]) -> Vec<u8> {
+    match bytes {
+        [byte] if *byte < 0x80 => vec![*byte],
+        _ => rlp_with_length(0x80, bytes),
+    }
+}
+
+fn rlp_list(items: &[Vec<u8>]) -> Vec<u8> {
+    rlp_with_length(0xc0, &items.concat())
+}
+
+/// Up to 55 bytes, the length is part of the first byte. Above that, the
+/// first byte holds the length of the length that follows it.
+fn rlp_with_length(first: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = if body.len() < 56 {
+        vec![first + body.len() as u8]
+    } else {
+        let length = body.len().to_be_bytes();
+        let length = without_leading_zeros(&length);
+        [&[first + 55 + length.len() as u8], length].concat()
+    };
+    out.extend(body);
+    out
 }
 
 #[cfg(test)]
